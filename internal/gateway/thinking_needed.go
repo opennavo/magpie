@@ -51,6 +51,41 @@ func withThinkingEnabled(body []byte) ([]byte, bool) {
 	return out, true
 }
 
+// budgetForThinking is the budget a Messages body that says thinking is
+// enabled but names none is sent: what its effort names, or the least
+// (neededBudget) when it names no effort.
+func budgetForThinking(body []byte) int {
+	if e := topGet(body, "output_config").Get("effort").String(); e != "" {
+		return ThinkingBudget(e)
+	}
+	return neededBudget
+}
+
+// withThinkingBudget is a Messages body whose thinking is "enabled" with
+// no budget_tokens sent with one (budgetForThinking); false for a body that
+// thinks off, names a budget already, or isn't JSON. A budget must sit
+// below max_tokens, which is raised past it.
+func withThinkingBudget(body []byte) ([]byte, bool) {
+	if !gjson.ValidBytes(body) {
+		return nil, false
+	}
+	th := topGet(body, "thinking")
+	if th.Get("type").String() != "enabled" || th.Get("budget_tokens").Int() > 0 {
+		return nil, false
+	}
+	var thinking map[string]any
+	if decodeJSON([]byte(th.Raw), &thinking) != nil {
+		return nil, false
+	}
+	budget := int64(budgetForThinking(body))
+	thinking["budget_tokens"] = budget
+	fields := map[string]any{"thinking": thinking}
+	if maxTokens := topGet(body, "max_tokens").Int(); maxTokens <= budget {
+		fields["max_tokens"] = budget + max(maxTokens, 1)
+	}
+	return withFields(body, fields), true
+}
+
 // markThinkingNeeded remembers that p takes model only thinking, by the
 // name magpie knows it and the vendor's (wire), which forwardOnce reads
 // off the body: thinking enabled isn't made adaptive for it there, as

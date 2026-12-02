@@ -43,6 +43,16 @@ import (
 // provider that refuses one is sent its system messages' text at the end of
 // the top-level system, and an empty one left out.
 //
+// Command Code's Provider API also turns away thinking "enabled" with no
+// budget_tokens: "Invalid input at thinking" (#8255, iyuzhu, whose ZCode
+// DeepSeek V4.1 Flash requests were refused on 2026-12-02). A request sent
+// thinking without a budget is asked again with the one its effort names
+// (withThinkingBudget), and from then on is sent it from the start. One
+// refused again with the field still there is sent no top-level thinking
+// field from then on, its messages' thinking blocks kept: ggbdpq's patch on
+// #8255 found the field refused for "adaptive" and "disabled" too, which
+// carry no budget.
+//
 // Copilot's Messages API turns away auto mode's `safeguards` (automode.go)
 // on its Claude models: 400 "safeguards: Extra inputs are not permitted"
 // (#1756, claude-opus-5.5). A provider that refuses it is sent none, and
@@ -101,25 +111,28 @@ import (
 
 // The refusals, remembered in unfit under the provider's id as betas are.
 const (
-	shapeDisplayNew = "shape:thinking.display=new" // a display other than summarized or omitted
-	shapeDisplay    = "shape:thinking.display"     // display at all
-	shapeTurnEffort = "shape:messages[].output_config"
-	shapeTurnSystem = "shape:messages[].role=system"
-	shapeSafeguards = "shape:safeguards"
-	shapeDeferred   = "shape:messages[].content[].tool_addition"
-	shapeRefsOnly   = "shape:tool_result.content=tool_reference"
-	shapeRefs       = "shape:tool_result.content[].tool_reference"
+	shapeDisplayNew     = "shape:thinking.display=new" // a display other than summarized or omitted
+	shapeDisplay        = "shape:thinking.display"     // display at all
+	shapeTurnEffort     = "shape:messages[].output_config"
+	shapeThinkingBudget = "shape:thinking.budget"
+	shapeThinkingField  = "shape:thinking field"
+	shapeTurnSystem     = "shape:messages[].role=system"
+	shapeSafeguards     = "shape:safeguards"
+	shapeDeferred       = "shape:messages[].content[].tool_addition"
+	shapeRefsOnly       = "shape:tool_result.content=tool_reference"
+	shapeRefs           = "shape:tool_result.content[].tool_reference"
 )
 
 var (
-	displayValueRefused = lazyre.New(`thinking\.(?:adaptive|enabled)\.display:? Input should be`)
-	displayRefused      = lazyre.New(`thinking\.(?:adaptive|enabled)\.display:? Extra inputs are not permitted`)
-	turnEffortRefused   = lazyre.New(`messages\.\d+\.output_config:? Extra inputs are not permitted|Mid-conversation reasoning effort \(configuration_update\) is not supported`)
-	turnRoleRefused     = lazyre.New(`messages\.(\d+)\.role\b`)
-	turnContentRefused  = lazyre.New(`messages\.(\d+)\.content(?:$|[^.\[\w])`)
-	safeguardsRefused   = lazyre.New(`\bsafeguards:? Extra inputs are not permitted`)
-	deferredRefused     = lazyre.New("messages\\[\\d+\\]\\.content: unknown variant `(?:tool_addition|tool_removal|tool_definition|tool_reference)`")
-	refsOnlyRefused     = lazyre.New("missing field `content`")
+	displayValueRefused   = lazyre.New(`thinking\.(?:adaptive|enabled)\.display:? Input should be`)
+	displayRefused        = lazyre.New(`thinking\.(?:adaptive|enabled)\.display:? Extra inputs are not permitted`)
+	turnEffortRefused     = lazyre.New(`messages\.\d+\.output_config:? Extra inputs are not permitted|Mid-conversation reasoning effort \(configuration_update\) is not supported`)
+	thinkingBudgetRefused = lazyre.New(`(?i)invalid input at thinking(?:$|[^.\w])`)
+	turnRoleRefused       = lazyre.New(`messages\.(\d+)\.role\b`)
+	turnContentRefused    = lazyre.New(`messages\.(\d+)\.content(?:$|[^.\[\w])`)
+	safeguardsRefused     = lazyre.New(`\bsafeguards:? Extra inputs are not permitted`)
+	deferredRefused       = lazyre.New("messages\\[\\d+\\]\\.content: unknown variant `(?:tool_addition|tool_removal|tool_definition|tool_reference)`")
+	refsOnlyRefused       = lazyre.New("missing field `content`")
 	// a refusal of tool_reference in words, not in a request echoed back
 	// (no brace between); refsRefused leaves out one that names it as what
 	// was expected (DeepSeek's "expected `tool_reference`" is about a
@@ -135,7 +148,8 @@ var (
 func knownDisplay(d string) bool { return d == "summarized" || d == "omitted" }
 
 // refuseShapes notes what of body the provider turned away in errBody, a
-// 400's; true when body has something to leave out on the next try.
+// 400's; true when body has something to leave out, or add, on the next
+// try.
 func (s *Server) refuseShapes(p provider.Provider, errBody, body []byte) bool {
 	fresh := false
 	named := false // a refusal one of the shapes below explains
@@ -156,6 +170,16 @@ func (s *Server) refuseShapes(p provider.Provider, errBody, body []byte) bool {
 	}
 	if turnEffortRefused.Match(errBody) && hasTurnEffort(body) {
 		mark(shapeTurnEffort)
+	}
+	if thinkingBudgetRefused.Match(errBody) {
+		th := topGet(s.thinkingAsTaken(p, body), "thinking")
+		switch {
+		case th.Get("type").String() == "enabled" && th.Get("budget_tokens").Int() <= 0 &&
+			s.fits(p.ID, shapeThinkingBudget, provider.Anthropic):
+			mark(shapeThinkingBudget)
+		case th.Exists():
+			mark(shapeThinkingField)
+		}
 	}
 	if safeguardsRefused.Match(errBody) && topGet(body, "safeguards").Exists() {
 		mark(shapeSafeguards)
@@ -250,8 +274,8 @@ func msgDeferred(m gjson.Result) bool {
 	return found
 }
 
-// withoutRefusedShapes is body as the provider takes it, leaving out what
-// it has refused before.
+// withoutRefusedShapes is body as the provider takes it, leaving out (or
+// adding) what it has refused before.
 func (s *Server) withoutRefusedShapes(p provider.Provider, body []byte) []byte {
 	if !s.fits(p.ID, shapeDeferred, provider.Anthropic) {
 		body = withoutDeferredTools(body)
@@ -264,6 +288,13 @@ func (s *Server) withoutRefusedShapes(p provider.Provider, body []byte) []byte {
 	}
 	if !s.fits(p.ID, shapeTurnSystem, provider.Anthropic) {
 		body = withSystemOnTop(body)
+	}
+	if !s.fits(p.ID, shapeThinkingField, provider.Anthropic) {
+		body = withoutFields(body, "thinking")
+	} else if !s.fits(p.ID, shapeThinkingBudget, provider.Anthropic) {
+		if nb, ok := withThinkingBudget(body); ok {
+			body = nb
+		}
 	}
 	if !s.fits(p.ID, shapeSafeguards, provider.Anthropic) && topGet(body, "safeguards").Exists() {
 		body = withoutFields(body, "safeguards")
